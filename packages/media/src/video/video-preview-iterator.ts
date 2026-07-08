@@ -3,6 +3,38 @@ import {releaseStableFrame} from '../canvas-ahead-of-time';
 import {roundTo4Digits} from '../helpers/round-to-4-digits';
 import type {PrewarmedVideoIteratorCache} from '../prewarm-iterator-for-looping';
 
+const MAX_FUTURE_FRAME_DISTANCE_IN_SECONDS = 0.003;
+const MAX_FUTURE_FRAME_DISTANCE_RATIO = 0.1;
+
+const shouldUseNextFrameForTimestamp = ({
+	time,
+	previousFrame,
+	nextFrame,
+}: {
+	time: number;
+	previousFrame: WrappedCanvas;
+	nextFrame: WrappedCanvas;
+}) => {
+	const mediaFrameDuration = nextFrame.timestamp - previousFrame.timestamp;
+
+	if (mediaFrameDuration <= 0) {
+		return false;
+	}
+
+	const nextDistance = nextFrame.timestamp - time;
+	const previousDistance = time - previousFrame.timestamp;
+
+	if (nextDistance <= 0 || previousDistance < 0) {
+		return false;
+	}
+
+	return (
+		nextDistance < previousDistance &&
+		nextDistance <= MAX_FUTURE_FRAME_DISTANCE_IN_SECONDS &&
+		nextDistance <= mediaFrameDuration * MAX_FUTURE_FRAME_DISTANCE_RATIO
+	);
+};
+
 export const createVideoIterator = async (
 	timeToSeek: number,
 	cache: PrewarmedVideoIteratorCache,
@@ -46,7 +78,6 @@ export const createVideoIterator = async (
 	const getNextOrNullIfNotAvailable = () => {
 		if (peekedFrame) {
 			const frame = peekedFrame;
-			setLastReturnedFrame(frame);
 			const retValue = {
 				type: 'got-frame-or-end' as const,
 				frame,
@@ -60,22 +91,11 @@ export const createVideoIterator = async (
 		if (next.type === 'pending') {
 			return {
 				type: 'need-to-wait-for-it' as const,
-				waitPromise: async () => {
-					const res = await next.wait();
-					if (res) {
-						setLastReturnedFrame(res);
-					} else {
-						iteratorEnded = true;
-					}
-
-					return res;
-				},
+				waitPromise: next.wait,
 			};
 		}
 
-		if (next.frame) {
-			setLastReturnedFrame(next.frame);
-		} else {
+		if (!next.frame) {
 			iteratorEnded = true;
 		}
 
@@ -110,10 +130,34 @@ export const createVideoIterator = async (
 		  }
 	> => {
 		const timestamp = roundTo4Digits(time);
+		const chooseBetweenPreviousAndNext = (nextFrame: WrappedCanvas) => {
+			if (!lastReturnedFrame) {
+				setLastReturnedFrame(nextFrame);
+				return nextFrame;
+			}
+
+			const selectedFrame = shouldUseNextFrameForTimestamp({
+				time,
+				previousFrame: lastReturnedFrame,
+				nextFrame,
+			})
+				? nextFrame
+				: lastReturnedFrame;
+
+			if (selectedFrame === nextFrame) {
+				setLastReturnedFrame(nextFrame);
+				if (peekedFrame === nextFrame) {
+					peekedFrame = null;
+				}
+			}
+
+			return selectedFrame;
+		};
+
 		if (lastReturnedFrame) {
 			const frameTimestamp = roundTo4Digits(lastReturnedFrame.timestamp);
 
-			if (timestamp < frameTimestamp) {
+			if (time + Number.EPSILON < lastReturnedFrame.timestamp) {
 				const lastFrameWasInitialFrame = lastReturnedFrame === initialFrame;
 				const firstFrameDoesSatisfy =
 					lastFrameWasInitialFrame &&
@@ -145,10 +189,48 @@ export const createVideoIterator = async (
 			);
 
 			if (frameTimestamp <= timestamp && frameEndTimestamp > timestamp) {
-				return {
-					type: 'satisfied' as const,
-					frame: lastReturnedFrame,
-				};
+				const shouldCheckNextFrame =
+					lastReturnedFrame.duration > 0 &&
+					time - lastReturnedFrame.timestamp >= lastFrameDuration / 2;
+
+				if (!shouldCheckNextFrame) {
+					return {
+						type: 'satisfied' as const,
+						frame: lastReturnedFrame,
+					};
+				}
+
+				const nextFrame = await peek();
+				if (!nextFrame) {
+					iteratorEnded = true;
+					return {
+						type: 'satisfied' as const,
+						frame: lastReturnedFrame,
+					};
+				}
+
+				if (nextFrame.timestamp > time + Number.EPSILON) {
+					return {
+						type: 'satisfied' as const,
+						frame: chooseBetweenPreviousAndNext(nextFrame),
+					};
+				}
+			} else if (frameTimestamp <= timestamp) {
+				const nextFrame = await peek();
+				if (!nextFrame) {
+					iteratorEnded = true;
+					return {
+						type: 'satisfied' as const,
+						frame: lastReturnedFrame,
+					};
+				}
+
+				if (nextFrame.timestamp > time + Number.EPSILON) {
+					return {
+						type: 'satisfied' as const,
+						frame: chooseBetweenPreviousAndNext(nextFrame),
+					};
+				}
 			}
 		}
 
@@ -168,45 +250,45 @@ export const createVideoIterator = async (
 
 		while (true) {
 			const frame = getNextOrNullIfNotAvailable();
+			const nextFrame =
+				frame.type === 'need-to-wait-for-it'
+					? await frame.waitPromise()
+					: frame.frame;
 
-			if (frame.type === 'need-to-wait-for-it') {
+			if (nextFrame === null) {
+				iteratorEnded = true;
+				if (lastReturnedFrame) {
+					return {
+						type: 'satisfied' as const,
+						frame: lastReturnedFrame,
+					};
+				}
+
 				return {
 					type: 'not-satisfied' as const,
-					reason: 'iterator did not have frame ready',
+					reason: 'iterator ended and did not have frame ready',
 				};
 			}
 
-			if (frame.type === 'got-frame-or-end') {
-				if (frame.frame === null) {
-					iteratorEnded = true;
-					if (lastReturnedFrame) {
-						return {
-							type: 'satisfied' as const,
-							frame: lastReturnedFrame,
-						};
-					}
-
-					return {
-						type: 'not-satisfied' as const,
-						reason: 'iterator ended and did not have frame ready',
-					};
-				}
-
-				const frameTimestamp = roundTo4Digits(frame.frame.timestamp);
-				const frameEndTimestamp = roundTo4Digits(
-					frame.frame.timestamp + frame.frame.duration,
-				);
-				if (frameTimestamp <= timestamp && frameEndTimestamp > timestamp) {
-					return {
-						type: 'satisfied' as const,
-						frame: frame.frame,
-					};
-				}
-
-				continue;
+			const frameTimestamp = roundTo4Digits(nextFrame.timestamp);
+			if (nextFrame.timestamp > time + Number.EPSILON && lastReturnedFrame) {
+				peekedFrame = nextFrame;
+				return {
+					type: 'satisfied' as const,
+					frame: chooseBetweenPreviousAndNext(nextFrame),
+				};
 			}
 
-			throw new Error('Unreachable');
+			const frameEndTimestamp = roundTo4Digits(
+				nextFrame.timestamp + nextFrame.duration,
+			);
+			setLastReturnedFrame(nextFrame);
+			if (frameTimestamp <= timestamp && frameEndTimestamp > timestamp) {
+				return {
+					type: 'satisfied' as const,
+					frame: nextFrame,
+				};
+			}
 		}
 	};
 
